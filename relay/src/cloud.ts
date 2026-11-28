@@ -175,11 +175,11 @@ export function textChunks(text: string, limit = 3400): string[] {
   if (chunk) chunks.push(chunk);
   return chunks;
 }
-async function outbox(env: Env, chunks: string[], replyEvent?: number | string): Promise<D1PreparedStatement> {
+async function outbox(env: Env, chunks: string[], replyEvent?: number | string, kind = "result"): Promise<D1PreparedStatement> {
   const id = crypto.randomUUID();
   const column = typeof replyEvent === "string" ? "dedupe_key" : "id";
-  return env.DB.prepare(`INSERT INTO cloud_outbox(id,sealed_chunks,created_at,list_event_id) VALUES(?,?,?,(SELECT id FROM cloud_events WHERE ${column}=?))`)
-    .bind(id, await seal(env, id, chunks), new Date().toISOString(), replyEvent ?? null);
+  return env.DB.prepare(`INSERT INTO cloud_outbox(id,sealed_chunks,created_at,list_event_id,cleanup_kind) VALUES(?,?,?,(SELECT id FROM cloud_events WHERE ${column}=?),?)`)
+    .bind(id, await seal(env, id, chunks), new Date().toISOString(), replyEvent ?? null, kind);
 }
 
 async function withLock(env: Env, work: () => Promise<Response>): Promise<Response> {
@@ -319,7 +319,7 @@ async function flush(env: Env, now = new Date()): Promise<void> {
   const afterRefresh = await env.DB.prepare("SELECT telegram_retry_at FROM cloud_lock WHERE singleton=1").first<{ telegram_retry_at: number }>();
   if (afterRefresh && afterRefresh.telegram_retry_at > Date.now()) return;
   const rows = await env.DB.prepare("SELECT * FROM cloud_outbox WHERE delivered_at IS NULL ORDER BY created_at,id LIMIT 2").all<{
-    id: string; sealed_chunks: string; next_chunk: number; digest_id: string | null; list_event_id: number | null;
+    id: string; sealed_chunks: string; next_chunk: number; digest_id: string | null; list_event_id: number | null; cleanup_kind: string;
   }>();
   let budget = 3;
   let trackedRepliesSent = false;
@@ -339,7 +339,7 @@ async function flush(env: Env, now = new Date()): Promise<void> {
         if (row.list_event_id !== null) {
           const result = await telegramRequest(env, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text: chunks[i], parse_mode: "HTML", disable_web_page_preview: true });
           if (!Number.isSafeInteger(result.message_id) || result.message_id! <= 0) throw new Error("Telegram did not return a reply message ID");
-          statements.push(trackCleanup(env, row.list_event_id, { message: result.message_id!, date: Date.now() / 1000 }));
+          statements.push(trackCleanup(env, row.list_event_id, { message: result.message_id!, date: Date.now() / 1000 }, false, row.cleanup_kind));
           trackedRepliesSent = true;
         } else await telegramSend(env, chunks[i]);
       } catch (error) {
@@ -419,7 +419,7 @@ async function webhook(request: Request, env: Env): Promise<Response> {
     if (quiet) statements.push(...await taskFeedback(env, key, ids, { message: message.message_id, date: message.date }, true, cmd!.information));
     else {
       if (preview) statements.push(trackCleanup(env, key, { message: message.message_id, date: message.date }));
-      statements.push(await outbox(env, chunks, (cmd?.action === "list" && pending) || preview ? key : undefined));
+      statements.push(await outbox(env, chunks, pending || preview ? key : undefined, pending ? "progress" : "result"));
     }
     await env.DB.batch(statements);
     await flush(env);
@@ -498,8 +498,9 @@ async function bridgeAck(request: Request, env: Env): Promise<Response> {
       const chunks = textChunks(message);
       if (event.action === "list" && event.digest_id) statements.push(env.DB.prepare("UPDATE interactive_digests SET dirty=1 WHERE id=? AND digest_date=? AND disabled=0")
         .bind(event.digest_id, singaporeClock(new Date()).date));
+      if (["sync", "retry"].includes(event.action)) statements.push(dirtyDigests(env));
       if (body.failed || !["read", "done", "dismiss", "read_information"].includes(event.action)) statements.push(await outbox(env, chunks,
-        event.action === "list" && !body.failed ? event.id : undefined));
+        event.id, body.failed ? "error" : "result"));
     }
     if (["read", "done", "dismiss"].includes(event.action)) statements.push(...await taskFeedback(env, event.id, ids, undefined, !body.failed));
     if (event.action === "read_information") statements.push(...await taskFeedback(env, event.id, ids, undefined, !body.failed, true));

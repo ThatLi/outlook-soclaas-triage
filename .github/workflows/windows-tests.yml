@@ -2,6 +2,7 @@ name: Windows tests
 
 on:
   pull_request:
+  push:
     branches:
       - main
   workflow_dispatch:
@@ -14,6 +15,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  telegram-lifecycle:
+    name: Telegram message lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - name: Install relay dependencies
+        run: npm ci
+      - name: Verify Telegram delivery and cleanup lifecycles
+        run: npm run test:lifecycle
+
   relay-tests:
     name: Cloudflare relay tests
     runs-on: ubuntu-latest
