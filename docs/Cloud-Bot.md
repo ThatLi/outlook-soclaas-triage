@@ -71,7 +71,9 @@ interactive digests. Accepted task commands are deleted only after feedback is
 delivered. Invalid commands remain visible. Successful task commands do not send
 separate queued/completed replies when an editable digest covers the tasks.
 `/list` bot acknowledgements are also cleaned up after a successful refresh;
-`/sync` and `/retry` keep their existing replies. Failures remain actionable.
+`/sync` and `/retry` acknowledgements and confirmations use the same temporary
+message lifecycle. Actionable failures remain visible until a successful equivalent
+command resolves them, including successful retries of only the remaining items.
 
 | Task state | Appearance |
 | --- | --- |
@@ -92,9 +94,28 @@ and newer waiting/reopen changes take precedence over older Outlook confirmation
 
 If no current editable digest contains a task, the bot sends a concise fallback
 reply. Earlier editions, including the old multi-message digests, remain history.
+Fallback confirmations stay readable until the next valid command; invalid commands
+do not dismiss them. Progress notices are removed once the result is available.
+Cleanup records persist across restarts. Transient deletions retry without repeating
+mailbox work; permanently rejected or expired deletions record a sanitized reason.
 Command deletion is best effort: commands older than 48 hours and permanently
 rejected deletions are skipped without undoing the action. Transient failures and
 Telegram retry delays preserve pending feedback and cleanup for retry.
+
+### Cleanup regression checks and deployment
+
+`AGENTS.md` defines the visual clutter policy. Run `npm run test:lifecycle`,
+`npm test`, and `npm run typecheck` in `relay`. Every pull request and push to main
+runs the **Telegram message lifecycle** CI job, alongside the full relay and
+Windows suites. Make that job a required status check in repository branch rules
+to prevent merging a failed check, including via manual overrides.
+
+Apply `0009_message_lifecycle.sql` before deploying this Worker version. It adds
+message kinds and deletion outcomes to existing persistent cleanup records; the
+legacy `list_event_id` column now links other temporary confirmations too. Existing
+tracked `/list` replies remain compatible. Older untracked confirmations lack saved
+Telegram message IDs and cannot be removed automatically by this migration. It
+does not delete chat history or replay failed mailbox commands.
 
 
 ## Daily news trial
@@ -158,7 +179,7 @@ free-tier CPU headroom or live Telegram delivery.
 
 ## Connecting an existing deployment
 
-The owner must already have a Worker, D1 schema through migration 0008, Telegram bot/private chat, independent relay bearer token, 32-byte encryption key, and independent webhook secret. Use the owner's approved HTTPS ingress. No shared public deployment is supplied. This repository's developer deployment configuration is not your deployment configuration; never reuse another person's database ID, address, bot or credentials.
+The owner must already have a Worker, D1 schema through migration 0009, Telegram bot/private chat, independent relay bearer token, 32-byte encryption key, and independent webhook secret. Use the owner's approved HTTPS ingress. No shared public deployment is supplied. This repository's developer deployment configuration is not your deployment configuration; never reuse another person's database ID, address, bot or credentials.
 
 For a new advanced deployment, the [outbound relay guide](Cloud-Relay.md) describes resource creation separately. The current Worker defaults to cloud bot mode and Cron every minute. Configure `CLOUD_BOT_ENABLED=true` for this mode and apply all migrations, then provide the additional `TELEGRAM_WEBHOOK_SECRET`. No automatic provisioning/template is provided by the installer. Match the ingress used for Windows requests and `/telegram/webhook`; an optional Pages service binding must point to the owner's Worker. Never copy personal ingress names from another deployment.
 

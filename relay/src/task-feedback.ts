@@ -81,13 +81,13 @@ async function feedbackDigests(env: Env, information: boolean) {
   }));
 }
 
-export function trackCleanup(env: Env, event: number | string, cleanup?: { message?: number; date?: number }, allowFallback = false) {
+export function trackCleanup(env: Env, event: number | string, cleanup?: { message?: number; date?: number }, allowFallback = false, kind = "command") {
   const column = typeof event === "string" ? "dedupe_key" : "id";
   const validCleanup = Number.isSafeInteger(cleanup?.message) && cleanup!.message! > 0 && Number.isFinite(cleanup?.date);
-  return env.DB.prepare(`INSERT INTO cloud_task_feedback(event_id,command_message_id,expires_at,allow_fallback,created_at)
-    SELECT id,?,?,?,? FROM cloud_events WHERE ${column}=?`)
+  return env.DB.prepare(`INSERT INTO cloud_task_feedback(event_id,command_message_id,expires_at,allow_fallback,created_at,kind)
+    SELECT id,?,?,?,?,? FROM cloud_events WHERE ${column}=?`)
     .bind(validCleanup ? cleanup!.message! : null, validCleanup ? cleanup!.date! * 1000 + 48 * 3600000 - 60000 : null,
-      allowFallback ? 1 : 0, new Date().toISOString(), event);
+      allowFallback ? 1 : 0, new Date().toISOString(), kind, event);
 }
 
 export async function taskFeedback(env: Env, event: number | string, ids: number[], cleanup?: { message?: number; date?: number }, allowFallback = true, information = false) {
@@ -112,28 +112,43 @@ export async function flushFeedback(env: Env) {
   const rows = await env.DB.prepare(`SELECT feedback.* FROM cloud_task_feedback feedback
     JOIN cloud_events event ON event.id=feedback.event_id
     WHERE feedback.delivered_at IS NULL AND feedback.retry_at<=?
+    AND (feedback.expires_at<=? OR (
+    (feedback.kind<>'progress' OR event.status<>'pending')
+    AND (feedback.kind<>'error' OR EXISTS (SELECT 1 FROM cloud_events newer
+      WHERE newer.id>event.id AND newer.action=event.action AND (newer.status='done' OR json_array_length(newer.completed_ids)>0)
+      AND NOT EXISTS (SELECT 1 FROM json_each(event.task_ids) target
+        WHERE target.value NOT IN (SELECT value FROM json_each(event.completed_ids))
+        AND NOT EXISTS (SELECT 1 FROM cloud_events resolved, json_each(resolved.completed_ids) completed
+          WHERE resolved.id>event.id AND resolved.action=event.action AND completed.value=target.value))
+      AND NOT EXISTS (SELECT 1 FROM cloud_outbox pending WHERE pending.list_event_id=newer.id AND pending.delivered_at IS NULL)))
+    AND (feedback.kind<>'result' OR event.action IN ('list','sync','retry','show')
+      OR EXISTS (SELECT 1 FROM interactive_digests WHERE digest_date=? AND disabled=0 AND message_id IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM cloud_events newer WHERE newer.id>event.id AND newer.dedupe_key LIKE 'tg:%' AND newer.action<>'invalid'))
     AND (event.action<>'show' OR feedback.expires_at IS NULL OR feedback.expires_at<=?
       OR EXISTS (SELECT 1 FROM cloud_events newer WHERE newer.id>event.id AND newer.dedupe_key LIKE 'tg:%' AND newer.action<>'invalid'))
-    ORDER BY feedback.id LIMIT 3`)
-    .bind(Date.now(), Date.now()).all<{ id: number; event_id: number; command_message_id: number | null; expires_at: number | null; allow_fallback: number; fallback_sent: number }>();
+    )) ORDER BY feedback.retry_at,feedback.id LIMIT 3`)
+    .bind(Date.now(), Date.now(), singaporeClock(new Date()).date, Date.now()).all<{ id: number; event_id: number; command_message_id: number | null; expires_at: number | null; allow_fallback: number; fallback_sent: number; kind: string }>();
   if (!rows.results.length) return;
   const digestsByKind = new Map<boolean, Awaited<ReturnType<typeof feedbackDigests>>>();
   for (const row of rows.results) {
     const event = (await env.DB.prepare("SELECT * FROM cloud_events WHERE id=?").bind(row.event_id).first<TaskEvent>())!;
-    if (event.action === "show" && (row.expires_at === null || row.expires_at <= Date.now())) {
-      await env.DB.prepare("UPDATE cloud_task_feedback SET delivered_at=? WHERE id=?").bind(new Date().toISOString(), row.id).run();
+    if (row.expires_at !== null && row.expires_at <= Date.now() && !row.allow_fallback) {
+      await env.DB.prepare("UPDATE cloud_task_feedback SET delivered_at=?,cleanup_error='expired' WHERE id=?")
+        .bind(new Date().toISOString(), row.id).run();
       continue;
     }
-    if (event.action === "list") {
+    if (["list", "sync", "retry"].includes(event.action)) {
       if (event.status === "pending") continue;
-      const digest = event.digest_id ? await env.DB.prepare("SELECT message_id,dirty,disabled FROM interactive_digests WHERE id=?")
-        .bind(event.digest_id).first<{ message_id: number | null; dirty: number; disabled: number }>() : null;
-      if (event.status === "failed" || !digest || digest.disabled) {
-        await env.DB.prepare("UPDATE cloud_task_feedback SET delivered_at=? WHERE id=?").bind(new Date().toISOString(), row.id).run();
-        continue;
+      if (event.status === "done") {
+        const digests = await env.DB.prepare("SELECT message_id,dirty FROM interactive_digests WHERE digest_date=? AND disabled=0")
+          .bind(singaporeClock(new Date()).date).all<{ message_id: number | null; dirty: number }>();
+        if (digests.results.some(digest => digest.dirty || digest.message_id === null)) continue;
+        if (!digests.results.length && !await env.DB.prepare("SELECT id FROM cloud_events WHERE id>? AND dedupe_key LIKE 'tg:%' AND action<>'invalid' LIMIT 1")
+          .bind(event.id).first()) continue;
       }
-      if (digest.message_id === null || digest.dirty) continue;
     }
+    if (row.kind === "progress" && await env.DB.prepare("SELECT id FROM cloud_outbox WHERE list_event_id=? AND delivered_at IS NULL LIMIT 1")
+      .bind(event.id).first()) continue;
     const ids: number[] = event.action === "show" ? [] : JSON.parse(event.task_ids);
     const information = event.action === "read_information";
     if (!digestsByKind.has(information)) digestsByKind.set(information, await feedbackDigests(env, information));
@@ -141,6 +156,12 @@ export async function flushFeedback(env: Env) {
     // Do not delete a command before all of today's targeted digests are current.
     if (relevant.some(digest => digest.message_id !== null && digest.dirty)) continue;
     const covered = new Set(relevant.filter(digest => digest.message_id !== null).flatMap(digest => digest.ids));
+    if (row.kind === "result" && ids.some(id => !covered.has(id)) && !await env.DB.prepare(
+      "SELECT id FROM cloud_events WHERE id>? AND dedupe_key LIKE 'tg:%' AND action<>'invalid' LIMIT 1").bind(event.id).first()) {
+      // Leave uncovered results readable without blocking cleanup for unrelated messages.
+      await env.DB.prepare("UPDATE cloud_task_feedback SET retry_at=? WHERE id=?").bind(Date.now() + 5000, row.id).run();
+      continue;
+    }
     try {
       if (row.allow_fallback && !row.fallback_sent && ids.some(id => !covered.has(id))) {
         const tasks = information ? new Map<number, TaskState>() : (await effectiveStates(env)).tasks;
@@ -151,14 +172,24 @@ export async function flushFeedback(env: Env) {
           groups.set(status, [...(groups.get(status) ?? []), id]);
         }
         const text = `${feedbackLabel(event)}\n${[...groups].map(([status, values]) => `${escapeHtml(status)}: ${values.map(id => `#${information ? "i" : ""}${id}`).join(", ")}`).join("\n")}`;
-        await telegramRequest(env, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text, parse_mode: "HTML" });
-        await env.DB.prepare("UPDATE cloud_task_feedback SET fallback_sent=1 WHERE id=?").bind(row.id).run();
+        const result = await telegramRequest(env, "sendMessage", { chat_id: env.TELEGRAM_CHAT_ID, text, parse_mode: "HTML" });
+        if (!Number.isSafeInteger(result.message_id) || result.message_id! <= 0) throw new Error("Telegram did not return a reply message ID");
+        await env.DB.batch([
+          trackCleanup(env, event.id, { message: result.message_id!, date: Date.now() / 1000 }, false,
+            event.status === "pending" ? "progress" : event.status === "failed" ? "error" : "result"),
+          env.DB.prepare("UPDATE cloud_task_feedback SET fallback_sent=1 WHERE id=?").bind(row.id),
+        ]);
       }
+      let cleanupError: string | null = null;
       if (row.command_message_id !== null && row.expires_at! > Date.now()) {
         try { await telegramRequest(env, "deleteMessage", { chat_id: env.TELEGRAM_CHAT_ID, message_id: row.command_message_id }); }
-        catch (error) { if (!(error instanceof TelegramFailure) || ![400, 403].includes(error.code)) throw error; }
-      }
-      await env.DB.prepare("UPDATE cloud_task_feedback SET delivered_at=? WHERE id=?").bind(new Date().toISOString(), row.id).run();
+        catch (error) {
+          if (!(error instanceof TelegramFailure) || ![400, 403].includes(error.code)) throw error;
+          cleanupError = `telegram_${error.code}`;
+        }
+      } else if (row.command_message_id !== null) cleanupError = "expired";
+      await env.DB.prepare("UPDATE cloud_task_feedback SET delivered_at=?,cleanup_error=? WHERE id=?")
+        .bind(new Date().toISOString(), cleanupError, row.id).run();
     } catch (error) {
       const delay = error instanceof TelegramFailure ? error.retryAfter : 0;
       await env.DB.prepare("UPDATE cloud_task_feedback SET retry_at=? WHERE id=?").bind(Date.now() + Math.max(5, delay) * 1000, row.id).run();

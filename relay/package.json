@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
+    "test:lifecycle": "vitest run test/cloud.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

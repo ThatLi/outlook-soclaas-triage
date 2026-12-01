@@ -39,6 +39,7 @@ class SQLiteD1 {
     this.db.exec(readFileSync(new URL("../migrations/0006_list_reply_cleanup.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0007_news_trial.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0008_rich_digests.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0009_message_lifecycle.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     let args: (string | number | null)[] = [];
@@ -282,7 +283,7 @@ describe("informational emails", () => {
     data.information![0].is_read = true; await publish(data);
     await ack({ event_id: job.id, task_id: 1 });
     expect(state(1)!.status).toBe("open");
-    expect(database.db.prepare("SELECT COUNT(*) AS count FROM cloud_task_feedback WHERE event_id=?").get(job.id)!.count).toBe(2);
+    expect(database.db.prepare("SELECT COUNT(*) AS count FROM cloud_task_feedback WHERE event_id=? AND kind='command'").get(job.id)!.count).toBe(2);
     expect(sent.join("\n")).toContain("#i1");
     expect(renderDigest(data).join("\n")).not.toContain("/read #i1");
   });
@@ -521,6 +522,138 @@ describe("quiet informational reads", () => {
   });
 });
 
+describe("Telegram message lifecycle", () => {
+  const deleted = () => telegramCalls.filter(call => call.method === "deleteMessage").map(call => call.body.message_id);
+  async function currentBrief() {
+    await command("/list"); await ack({ event_id: (await poll()).job!.id });
+    telegramCalls = []; sent = [];
+    return digestRows()[0].message_id;
+  }
+  it.each(["/sync", "/retry"])("cleans %s progress and success after the brief is current", async text => {
+    const brief = await currentBrief();
+    await command(text); const queued = nextMessage; const job = (await poll()).job!;
+    expect(deleted()).toEqual([]);
+    await ack({ event_id: job.id }); const completed = nextMessage;
+    expect(deleted()).toContain(queued); expect(deleted()).toContain(completed);
+    expect(deleted()).not.toContain(brief);
+    expect((await poll()).job).toBeNull();
+  });
+  it("tracks fallback progress and confirmations until the next valid command", async () => {
+    await command("/done #1"); const queued = nextMessage; const job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 1 }); const completed = nextMessage;
+    expect(state(1)?.status).toBe("done");
+    expect(deleted()).not.toContain(completed);
+    await command("bad command"); expect(deleted()).not.toContain(completed);
+    env = { ...env }; // A fresh invocation has only persisted state for cleanup.
+    await command("/status"); await poll();
+    expect(deleted()).toContain(queued); expect(deleted()).toContain(completed);
+    expect(state(1)?.status).toBe("done");
+  });
+  it("removes progress on failure and retains the error until a successful retry", async () => {
+    const brief = await currentBrief();
+    await command("/sync"); const queued = nextMessage; const failed = (await poll()).job!;
+    await ack({ event_id: failed.id, failed: true }); const error = nextMessage;
+    expect(deleted()).toContain(queued); expect(deleted()).not.toContain(error);
+    await command("/status"); expect(deleted()).not.toContain(error);
+    await command("/sync"); await ack({ event_id: (await poll()).job!.id }); await poll();
+    expect(deleted()).toContain(error); expect(deleted()).not.toContain(brief);
+  });
+  it("keeps successful fallback feedback through deletion retry without replaying work", async () => {
+    await command("/done #1"); const job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 1 }); const completed = nextMessage;
+    const normal = telegramMock();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => url.endsWith("deleteMessage")
+      ? Response.json({ ok: false, parameters: { retry_after: 30 } }, { status: 429 }) : normal(url, init)));
+    await command("/status");
+    const confirmations = sent.filter(text => text.includes("Completed: /done")).length;
+    env = { ...env }; vi.setSystemTime(new Date(Date.now() + 31000)); vi.stubGlobal("fetch", telegramMock());
+    await poll(); await poll();
+    expect(deleted()).toContain(completed);
+    expect(sent.filter(text => text.includes("Completed: /done"))).toHaveLength(confirmations);
+    expect(state(1)?.status).toBe("done"); expect((await poll()).job).toBeNull();
+  });
+  it("keeps partial-read errors until all failed references are confirmed by a retry", async () => {
+    await currentBrief();
+    await command("/read #1 #2"); const job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 1 }); await ack({ event_id: job.id, failed: true }); const error = nextMessage;
+    await command("/read #1"); await ack({ event_id: (await poll()).job!.id, task_id: 1 });
+    expect(deleted()).not.toContain(error);
+    await command("/read #2"); const retry = (await poll()).job!;
+    await ack({ event_id: retry.id, task_id: 2 }); await poll();
+    expect(deleted()).toContain(error);
+  });
+  it("does not remove sync notices before a failed brief edit recovers", async () => {
+    const brief = await currentBrief();
+    await command("/sync"); const queued = nextMessage; const job = (await poll()).job!;
+    database.db.prepare("UPDATE interactive_digests SET last_payload_sha256=NULL").run();
+    const normal = telegramMock();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => url.endsWith("editMessageText")
+      ? Response.json({ ok: false }, { status: 503 }) : normal(url, init)));
+    await ack({ event_id: job.id }); const completed = nextMessage;
+    expect(deleted()).toEqual([]); expect(digestRows()[0].dirty).toBe(1);
+    env = { ...env }; vi.setSystemTime(new Date(Date.now() + 6000)); vi.stubGlobal("fetch", telegramMock());
+    await poll(); await poll();
+    expect(digestRows()[0].dirty).toBe(0);
+    expect(deleted()).toContain(queued); expect(deleted()).toContain(completed); expect(deleted()).not.toContain(brief);
+    expect(sent.filter(text => text.includes("/sync completed"))).toHaveLength(1);
+  });
+  it("resolves old errors using confirmed items across partially failed retries", async () => {
+    const data = fixture(); data.tasks.push({ ...data.tasks[0], id: 3 }); await publish(data);
+    await currentBrief();
+    await command("/read #1 #2 #3"); let job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 1 }); await ack({ event_id: job.id, failed: true }); const firstError = nextMessage;
+    await command("/read #2 #3"); job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 2 }); await ack({ event_id: job.id, failed: true }); const secondError = nextMessage;
+    expect(deleted()).not.toContain(firstError);
+    await command("/read #3"); job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 3 }); await poll();
+    expect(deleted()).toContain(firstError); expect(deleted()).toContain(secondError);
+  });
+  it("cleans a fallback confirmation when a later scheduled brief covers its result", async () => {
+    await command("/waiting #1"); const confirmation = nextMessage;
+    expect(deleted()).not.toContain(confirmation);
+    vi.setSystemTime(new Date(Date.now() + 24 * 3600000));
+    await runCloudScheduled(env); await poll();
+    const brief = digestRows()[0];
+    expect((await storedPages(brief)).join("\n")).toContain("Waiting");
+    expect(deleted()).toContain(confirmation); expect(deleted()).not.toContain(brief.message_id);
+  });
+  it("records permanent deletion rejection and skips replaying the notification", async () => {
+    await currentBrief(); await command("/sync"); const job = (await poll()).job!;
+    const normal = telegramMock();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => url.endsWith("deleteMessage")
+      ? Response.json({ ok: false, error_code: 403 }, { status: 403 }) : normal(url, init)));
+    await ack({ event_id: job.id }); await poll();
+    const outcomes = database.db.prepare("SELECT cleanup_error,delivered_at FROM cloud_task_feedback WHERE event_id=?").all(job.id);
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes.every(row => row.cleanup_error === "telegram_403" && row.delivered_at !== null)).toBe(true);
+    telegramCalls = []; vi.stubGlobal("fetch", telegramMock()); await poll();
+    expect(telegramCalls).toEqual([]);
+  });
+  it("records expired bot confirmations while preserving the historical daily brief", async () => {
+    const brief = await currentBrief(); await command("/sync"); const job = (await poll()).job!;
+    await ack({ event_id: job.id });
+    // Simulate a deletion retry surviving past the service's allowed window.
+    database.db.prepare("UPDATE cloud_task_feedback SET delivered_at=NULL,retry_at=0 WHERE event_id=?").run(job.id);
+    vi.setSystemTime(new Date(Date.now() + 49 * 3600000)); telegramCalls = [];
+    await command("/status"); await poll();
+    expect(deleted()).not.toContain(brief);
+    const outcomes = database.db.prepare("SELECT cleanup_error,delivered_at FROM cloud_task_feedback WHERE event_id=?").all(job.id);
+    expect(outcomes.every(row => row.cleanup_error === "expired" && row.delivered_at !== null)).toBe(true);
+    expect(deleted()).toEqual([]);
+  });
+  it("tracks informational fallback confirmations separately from task feedback", async () => {
+    const data = fixture();
+    data.information = [{ id: 1, summary: "FYI", subject: "FYI", sender_name: "Sender", sender_address: "",
+      received_at: new Date().toISOString(), is_read: false }];
+    await publish(data); await command("/read #i1"); const job = (await poll()).job!;
+    await ack({ event_id: job.id, task_id: 1 }); const confirmation = nextMessage;
+    expect(deleted()).not.toContain(confirmation);
+    await command("/status"); await poll();
+    expect(deleted()).toContain(confirmation); expect(state(1)?.status).toBe("open");
+  });
+});
+
 describe("temporary /list acknowledgement messages", () => {
   function replies(event: number) {
     return database.db.prepare("SELECT command_message_id,delivered_at FROM cloud_task_feedback WHERE event_id=? ORDER BY id").all(event);
@@ -576,26 +709,32 @@ describe("temporary /list acknowledgement messages", () => {
   });
   it("leaves failure messages visible", async () => {
     await command("/list"); const job = (await poll()).job!;
+    const queued = Number(replies(job.id)[0].command_message_id);
     await ack({ event_id: job.id, failed: true });
     expect(sent.at(-1)).toContain("/list failed on the bridge");
-    expect(telegramCalls.filter(call => call.method === "deleteMessage")).toHaveLength(0);
-    expect(database.db.prepare("SELECT id FROM cloud_task_feedback WHERE delivered_at IS NULL").get()).toBeUndefined();
+    expect(telegramCalls.filter(call => call.method === "deleteMessage").map(call => call.body.message_id)).toEqual([queued]);
+    expect(database.db.prepare("SELECT kind FROM cloud_task_feedback WHERE delivered_at IS NULL").get()?.kind).toBe("error");
   });
   it("skips expired pending-notice cleanup while deleting the new completion notice", async () => {
     await command("/list"); const job = (await poll()).job!;
     const queued = Number(replies(job.id)[0].command_message_id);
     vi.setSystemTime(new Date(Date.now() + 49 * 3600000));
     await ack({ event_id: job.id });
+    await command("/status");
     const deleted = telegramCalls.filter(call => call.method === "deleteMessage").map(call => call.body.message_id);
     expect(deleted).not.toContain(queued);
     expect(deleted).toEqual([Number(replies(job.id)[1].command_message_id)]);
   });
-  it("keeps /sync and /retry replies unchanged", async () => {
+  it("keeps /sync and /retry results readable without a current brief until the next command", async () => {
+    const confirmations: number[] = [];
     for (const text of ["/sync", "/retry"]) {
       await command(text); await ack({ event_id: (await poll()).job!.id });
+      confirmations.push(nextMessage);
     }
     expect(sent).toHaveLength(4);
-    expect(telegramCalls.filter(call => call.method === "deleteMessage")).toHaveLength(0);
+    expect(telegramCalls.some(call => call.method === "deleteMessage" && call.body.message_id === confirmations[1])).toBe(false);
+    await command("/status"); await poll();
+    for (const id of confirmations) expect(telegramCalls.some(call => call.method === "deleteMessage" && call.body.message_id === id)).toBe(true);
   });
 });
 
@@ -706,13 +845,13 @@ describe("PR #13 quiet task feedback with interactive pages", () => {
     expect(telegramCalls.at(-1)?.method).toBe("deleteMessage");
     telegramCalls = [];
     await command("/reopen #1", 841, { date: Math.floor(Date.now() / 1000) - 49 * 3600 });
-    expect(telegramCalls.every(call => call.method === "sendMessage")).toBe(true);
+    expect(telegramCalls.some(call => call.method === "deleteMessage" && call.body.message_id === 841)).toBe(false);
     const accepted = telegramMock();
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => url.endsWith("deleteMessage")
       ? Response.json({ ok: false }, { status: 400 }) : accepted(url, init)));
     await command("/waiting #1", 842);
     expect(state(1)?.status).toBe("waiting");
-    expect(database.db.prepare("SELECT id FROM cloud_task_feedback WHERE delivered_at IS NULL").get()).toBeUndefined();
+    expect(database.db.prepare("SELECT id FROM cloud_task_feedback WHERE kind='command' AND delivered_at IS NULL").get()).toBeUndefined();
   });
   it("keeps annotations within the page budget and encrypts retained layouts", async () => {
     const data = fixture(); data.tasks = Array.from({ length: 100 }, (_, index) => ({ ...data.tasks[0], id: index + 1,
@@ -1099,9 +1238,9 @@ describe("cloud bot with real SQLite", () => {
     expect(pending).toBeDefined();
     expect(JSON.stringify(pending)).not.toContain("Private task");
     vi.setSystemTime(new Date(Date.now() + 6000));
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ ok: true })));
+    vi.stubGlobal("fetch", telegramMock());
     await command("/waiting #1", 1);
-    expect(database.db.prepare("SELECT * FROM cloud_task_feedback WHERE delivered_at IS NULL").get()).toBeUndefined();
+    expect(database.db.prepare("SELECT * FROM cloud_task_feedback WHERE kind='command' AND delivered_at IS NULL").get()).toBeUndefined();
     expect(database.db.prepare("SELECT count(*) AS n FROM cloud_events").get()?.n).toBe(1);
   });
   it("generates a fresh daily cloud digest using changed states once per Singapore date", async () => {
